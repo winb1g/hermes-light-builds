@@ -1,0 +1,128 @@
+# Builds the remote-only "Hermes Light" desktop client (no agent, no Python) for Windows
+# from NousResearch/hermes-agent and publishes an unsigned portable zip as a release.
+#
+# Triggers: daily (latest upstream release), or manual with an optional ref
+# (a tag like v0.22.2, a branch like main, or blank = latest release).
+# Already-built refs are skipped, so the daily run is a cheap no-op.
+
+name: Build Hermes Light (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream tag or branch (blank = latest release; 'main' = upstream HEAD)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "17 6 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}   # no checkout of this repo in the job
+      INPUT_REF: ${{ inputs.ref }}
+    steps:
+      - name: Resolve upstream ref and skip if already built
+        id: ref
+        shell: pwsh
+        run: |
+          $ref = $env:INPUT_REF
+          if (-not $ref) { $ref = gh api repos/NousResearch/hermes-agent/releases/latest --jq .tag_name }
+          if (-not $ref) { throw "could not resolve upstream ref" }
+          $sha = gh api "repos/NousResearch/hermes-agent/commits/$ref" --jq .sha
+          if ($sha -notmatch '^[0-9a-f]{40}$') { throw "could not resolve $ref to a commit" }
+          $isTag = $ref -match '^v\d'
+          $label = if ($isTag) { $ref } else { "$ref-$($sha.Substring(0,7))" }
+          "ref=$ref"     >> $env:GITHUB_OUTPUT
+          "sha=$sha"     >> $env:GITHUB_OUTPUT
+          "label=$label" >> $env:GITHUB_OUTPUT
+          "pre=$((-not $isTag).ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          gh release view "light-$label" *> $null
+          "skip=$(($LASTEXITCODE -eq 0).ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          $global:LASTEXITCODE = 0
+
+      - uses: actions/setup-python@v5
+        if: steps.ref.outputs.skip != 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Fetch upstream at exact commit (short path avoids MAX_PATH)
+        if: steps.ref.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          SHA: ${{ steps.ref.outputs.sha }}
+        run: |
+          git init C:\h
+          git -C C:\h config core.longpaths true
+          git -C C:\h remote add origin https://github.com/NousResearch/hermes-agent
+          git -C C:\h fetch --depth 1 origin $env:SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C C:\h checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Test-Path C:\h\scripts\bundles\desktop.py)) { throw "this ref has no desktop build system" }
+          $global:LASTEXITCODE = 0
+
+      - name: Build light variant
+        if: steps.ref.outputs.skip != 'true'
+        working-directory: C:\h
+        shell: pwsh
+        env:
+          SHA: ${{ steps.ref.outputs.sha }}
+        run: |
+          $env:PYTHONUTF8 = '1'
+          python scripts\bundles\desktop.py --commit=$env:SHA --variant light
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Zip and checksum
+        if: steps.ref.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          LABEL: ${{ steps.ref.outputs.label }}
+        run: |
+          $dir = 'C:\h\apps\desktop\release\win-unpacked'
+          if (-not (Test-Path $dir)) {
+            throw "no win-unpacked; release dir: $((Get-ChildItem C:\h\apps\desktop\release -ErrorAction SilentlyContinue).Name -join ', ')"
+          }
+          $exe = Get-ChildItem $dir -Filter *.exe | Where-Object { $_.Name -like 'hermes*light*' } | Select-Object -First 1
+          if (-not $exe) { throw "light exe not found: $((Get-ChildItem $dir).Name -join ', ')" }
+          foreach ($need in 'resources\app.asar', 'resources\install-stamp.json') {
+            if (-not (Test-Path (Join-Path $dir $need))) { throw "incomplete app: missing $need" }
+          }
+          if (Test-Path (Join-Path $dir 'resources\agent-payload')) { throw "agent-payload present; not a light build" }
+          $mb = [math]::Round(((Get-ChildItem $dir -Recurse | Measure-Object Length -Sum).Sum / 1MB), 1)
+          Write-Host "exe=$($exe.Name) folder=${mb}MB"
+          if ($mb -gt 700) { throw "folder is ${mb}MB; not a light build" }
+          $out = Join-Path $env:GITHUB_WORKSPACE 'out'
+          New-Item -ItemType Directory $out | Out-Null
+          $name = "HermesLight-$env:LABEL-win-x64.zip"
+          Compress-Archive -Path "$dir\*" -DestinationPath (Join-Path $out $name)
+          "$((Get-FileHash (Join-Path $out $name) -Algorithm SHA256).Hash.ToLower())  $name" | Set-Content (Join-Path $out 'SHA256SUMS')
+
+      - name: Publish release
+        if: steps.ref.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          LABEL: ${{ steps.ref.outputs.label }}
+          REF: ${{ steps.ref.outputs.ref }}
+          SHA: ${{ steps.ref.outputs.sha }}
+          PRE: ${{ steps.ref.outputs.pre }}
+        run: |
+          $files = Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE 'out') | ForEach-Object FullName
+          $notes = @"
+          Unofficial remote-only (Light) Windows build of [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) ``$env:REF`` (commit [$($env:SHA.Substring(0,7))](https://github.com/NousResearch/hermes-agent/commit/$env:SHA)).
+
+          - Unzip and run ``hermes-light-*.exe``. **Unsigned**: SmartScreen will warn (More info > Run anyway). Verify ``SHA256SUMS``.
+          - No local agent. On first launch choose **Connect to existing Hermes**; the remote must run the Hermes dashboard.
+          - Reports version 0.0.0 and has no auto-update; this is how upstream commit builds work. Keep client close to your backend's version.
+          "@
+          $ghArgs = @("light-$env:LABEL") + $files + @('--title', "Hermes Light $env:LABEL", '--notes', $notes)
+          if ($env:PRE -eq 'true') { $ghArgs += '--prerelease' }
+          gh release create @ghArgs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
