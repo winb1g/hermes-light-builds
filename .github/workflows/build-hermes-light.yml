@@ -1,9 +1,10 @@
 # Builds the remote-only "Hermes Light" desktop client (no agent, no Python) for Windows
 # from NousResearch/hermes-agent and publishes an unsigned portable zip as a release.
 #
-# Triggers: daily (latest upstream release), or manual with an optional ref
-# (a tag like v0.22.2, a branch like main, or blank = latest release).
-# Already-built refs are skipped, so the daily run is a cheap no-op.
+# Triggers: twice a month, on the 1st and 15th (latest upstream release), or
+# manual with an optional ref (a tag like v0.22.2, a branch like main, or
+# blank = latest release). Already-built refs are skipped, so scheduled runs
+# are a cheap no-op.
 
 name: Build Hermes Light (Windows)
 
@@ -15,7 +16,7 @@ on:
         required: false
         default: ""
   schedule:
-    - cron: "17 6 * * *"
+    - cron: "17 6 1,15 * *"
 
 permissions:
   contents: write
