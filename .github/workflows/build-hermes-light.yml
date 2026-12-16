@@ -2,9 +2,11 @@
 # from NousResearch/hermes-agent and publishes an unsigned portable zip as a release.
 #
 # Triggers: twice a month, on the 1st and 15th (latest upstream release), or
-# manual with an optional ref (a tag like v0.22.2, a branch like main, or
-# blank = latest release). Already-built refs are skipped, so scheduled runs
-# are a cheap no-op.
+# manual with an optional ref (a tag like v1.0.5, a branch like main, or
+# blank = latest release). Already-built refs are skipped.
+#
+# The plan job is a cheap Linux runner so the Windows runner only starts when
+# there is actually something new to build.
 
 name: Build Hermes Light (Windows)
 
@@ -21,44 +23,80 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-hermes-light
+  cancel-in-progress: false
+
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.ref.outputs.skip }}
+      ref: ${{ steps.ref.outputs.ref }}
+      sha: ${{ steps.ref.outputs.sha }}
+      label: ${{ steps.ref.outputs.label }}
+      pre: ${{ steps.ref.outputs.pre }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      INPUT_REF: ${{ inputs.ref }}
+    steps:
+      - name: Resolve upstream ref and decide whether to build
+        id: ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="$INPUT_REF"
+          if [ -z "$ref" ]; then
+            ref=$(gh api repos/NousResearch/hermes-agent/releases/latest --jq .tag_name)
+          fi
+          if [ -z "$ref" ]; then
+            echo "could not resolve upstream ref"
+            exit 1
+          fi
+          sha=$(gh api "repos/NousResearch/hermes-agent/commits/$ref" --jq .sha)
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "could not resolve $ref to a commit"
+            exit 1
+          fi
+          if [[ "$ref" =~ ^v[0-9] ]]; then
+            label="$ref"
+            pre=false
+          else
+            label="$ref-${sha:0:7}"
+            pre=true
+          fi
+          skip=false
+          if gh release view "light-$label" >/dev/null 2>&1; then
+            skip=true
+          fi
+          {
+            echo "ref=$ref"
+            echo "sha=$sha"
+            echo "label=$label"
+            echo "pre=$pre"
+            echo "skip=$skip"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream $ref @ $sha -> release light-$label (skip=$skip)"
+
   build:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}   # no checkout of this repo in the job
-      INPUT_REF: ${{ inputs.ref }}
     steps:
-      - name: Resolve upstream ref and skip if already built
-        id: ref
-        shell: pwsh
-        run: |
-          $ref = $env:INPUT_REF
-          if (-not $ref) { $ref = gh api repos/NousResearch/hermes-agent/releases/latest --jq .tag_name }
-          if (-not $ref) { throw "could not resolve upstream ref" }
-          $sha = gh api "repos/NousResearch/hermes-agent/commits/$ref" --jq .sha
-          if ($sha -notmatch '^[0-9a-f]{40}$') { throw "could not resolve $ref to a commit" }
-          $isTag = $ref -match '^v\d'
-          $label = if ($isTag) { $ref } else { "$ref-$($sha.Substring(0,7))" }
-          "ref=$ref"     >> $env:GITHUB_OUTPUT
-          "sha=$sha"     >> $env:GITHUB_OUTPUT
-          "label=$label" >> $env:GITHUB_OUTPUT
-          "pre=$((-not $isTag).ToString().ToLower())" >> $env:GITHUB_OUTPUT
-          gh release view "light-$label" *> $null
-          "skip=$(($LASTEXITCODE -eq 0).ToString().ToLower())" >> $env:GITHUB_OUTPUT
-          $global:LASTEXITCODE = 0
-
-      - uses: actions/setup-python@v5
-        if: steps.ref.outputs.skip != 'true'
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Fetch upstream at exact commit (short path avoids MAX_PATH)
-        if: steps.ref.outputs.skip != 'true'
         shell: pwsh
         env:
-          SHA: ${{ steps.ref.outputs.sha }}
+          SHA: ${{ needs.plan.outputs.sha }}
         run: |
           git init C:\h
           git -C C:\h config core.longpaths true
@@ -71,21 +109,19 @@ jobs:
           $global:LASTEXITCODE = 0
 
       - name: Build light variant
-        if: steps.ref.outputs.skip != 'true'
         working-directory: C:\h
         shell: pwsh
         env:
-          SHA: ${{ steps.ref.outputs.sha }}
+          SHA: ${{ needs.plan.outputs.sha }}
         run: |
           $env:PYTHONUTF8 = '1'
           python scripts\bundles\desktop.py --commit=$env:SHA --variant light
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      - name: Zip and checksum
-        if: steps.ref.outputs.skip != 'true'
+      - name: Verify, zip and checksum
         shell: pwsh
         env:
-          LABEL: ${{ steps.ref.outputs.label }}
+          LABEL: ${{ needs.plan.outputs.label }}
         run: |
           $dir = 'C:\h\apps\desktop\release\win-unpacked'
           if (-not (Test-Path $dir)) {
@@ -97,8 +133,10 @@ jobs:
             if (-not (Test-Path (Join-Path $dir $need))) { throw "incomplete app: missing $need" }
           }
           if (Test-Path (Join-Path $dir 'resources\agent-payload')) { throw "agent-payload present; not a light build" }
+          $stamp = Get-Content (Join-Path $dir 'resources\install-stamp.json') -Raw | ConvertFrom-Json
+          if ($stamp.payload -ne 'light') { throw "install-stamp payload is '$($stamp.payload)', expected 'light'" }
           $mb = [math]::Round(((Get-ChildItem $dir -Recurse | Measure-Object Length -Sum).Sum / 1MB), 1)
-          Write-Host "exe=$($exe.Name) folder=${mb}MB"
+          Write-Host "exe=$($exe.Name) payload=$($stamp.payload) folder=${mb}MB"
           if ($mb -gt 700) { throw "folder is ${mb}MB; not a light build" }
           $out = Join-Path $env:GITHUB_WORKSPACE 'out'
           New-Item -ItemType Directory $out | Out-Null
@@ -107,13 +145,12 @@ jobs:
           "$((Get-FileHash (Join-Path $out $name) -Algorithm SHA256).Hash.ToLower())  $name" | Set-Content (Join-Path $out 'SHA256SUMS')
 
       - name: Publish release
-        if: steps.ref.outputs.skip != 'true'
         shell: pwsh
         env:
-          LABEL: ${{ steps.ref.outputs.label }}
-          REF: ${{ steps.ref.outputs.ref }}
-          SHA: ${{ steps.ref.outputs.sha }}
-          PRE: ${{ steps.ref.outputs.pre }}
+          LABEL: ${{ needs.plan.outputs.label }}
+          REF: ${{ needs.plan.outputs.ref }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          PRE: ${{ needs.plan.outputs.pre }}
         run: |
           $files = Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE 'out') | ForEach-Object FullName
           $notes = @"
